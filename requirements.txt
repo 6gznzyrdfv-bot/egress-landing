@@ -1,0 +1,3 @@
+# 落点服务端（tunnel_server.py / ws.py / aesgcm.py）只用 Python 标准库，
+# 不需要任何第三方包。此文件存在只是为了让 Render / Koyeb / HF 的
+# 「Python 项目」识别器正常工作，避免它去猜 requirements。
