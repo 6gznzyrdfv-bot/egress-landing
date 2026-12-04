@@ -21,17 +21,32 @@ OP_CLOSE = 0x8
 OP_PING = 0x9
 OP_PONG = 0xA
 
+# v1.13.3：单帧上限。项目的 CHUNK 是 16~64 KiB 级，1 MiB 留足余量；
+# 对端声明一个超大长度时立刻拒绝，而不是让 readexactly() 一直等/一直分配。
+MAX_FRAME_SIZE = 1024 * 1024
+_VALID_OPCODES = (OP_TEXT, OP_BIN, OP_CLOSE, OP_PING, OP_PONG)
+
 
 def accept_key(key: str) -> str:
     return base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
 
 
 def _xor(data: bytes, key: bytes) -> bytes:
-    """按 4 字节循环异或；用整数位运算比逐字节快一个数量级"""
+    """按 4 字节循环异或；用整数位运算比逐字节快一个数量级。
+
+    v1.13.3：整帧一次性转大整数在超大帧上会产生成倍的大对象开销，
+    改为分块（8 KiB，4 的倍数）异或，语义完全一致但内存有上界。
+    """
     if not data:
         return b""
     k = (key * (len(data) // 4 + 1))[: len(data)]
-    return (int.from_bytes(data, "big") ^ int.from_bytes(k, "big")).to_bytes(len(data), "big")
+    if len(data) <= 8192:
+        return (int.from_bytes(data, "big") ^ int.from_bytes(k, "big")).to_bytes(len(data), "big")
+    out = bytearray(len(data))
+    for i in range(0, len(data), 8192):
+        d, kk = data[i:i + 8192], k[i:i + 8192]
+        out[i:i + 8192] = (int.from_bytes(d, "big") ^ int.from_bytes(kk, "big")).to_bytes(len(d), "big")
+    return bytes(out)
 
 
 def encode_frame(payload: bytes, opcode: int = OP_BIN, mask: bool = True) -> bytes:
@@ -52,17 +67,43 @@ def encode_frame(payload: bytes, opcode: int = OP_BIN, mask: bool = True) -> byt
     return bytes(head) + key + _xor(payload, key)
 
 
-async def read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
-    """返回 (opcode, payload)；连接结束时抛 IncompleteReadError"""
+async def read_frame(reader: asyncio.StreamReader,
+                     expect_masked: bool | None = None) -> tuple[int, bytes]:
+    """返回 (opcode, payload)；连接结束时抛 IncompleteReadError。
+
+    v1.13.3 加固（审核意见 S06 / 问题 7）：
+      · 单帧长度上限，且 64 位长度最高位必须为 0
+      · 校验 RSV 保留位、opcode 白名单、FIN（本项目不支持分片帧）
+      · 控制帧必须 FIN=1 且 <=125 字节
+      · expect_masked 显式指定角色方向：客户端收服务端帧应未掩码，
+        WS 服务端收客户端帧必须掩码；None 表示沿用旧行为（不校验）
+    这些检查不改变合法帧格式，Worker 用标准 WebSocket API 发的帧全部合规。
+    """
     b1 = (await reader.readexactly(1))[0]
+    fin = bool(b1 & 0x80)
+    if b1 & 0x70:
+        raise ValueError("非法 RSV 位")
     opcode = b1 & 0x0F
+    if opcode not in _VALID_OPCODES:
+        raise ValueError(f"非法 opcode {opcode:#x}")
+    if not fin:
+        raise ValueError("不支持分片帧")
     b2 = (await reader.readexactly(1))[0]
-    masked = b2 & 0x80
+    masked = bool(b2 & 0x80)
+    if expect_masked is not None and masked != expect_masked:
+        raise ValueError("帧掩码方向与角色不符")
     n = b2 & 0x7F
     if n == 126:
         n = struct.unpack("!H", await reader.readexactly(2))[0]
     elif n == 127:
-        n = struct.unpack("!Q", await reader.readexactly(8))[0]
+        raw = await reader.readexactly(8)
+        if raw[0] & 0x80:
+            raise ValueError("非法 64 位帧长度")
+        n = struct.unpack("!Q", raw)[0]
+    if opcode >= 0x8 and n > 125:
+        raise ValueError("控制帧超过 125 字节")
+    if n > MAX_FRAME_SIZE:
+        raise ValueError(f"帧长度 {n} 超过上限 {MAX_FRAME_SIZE}")
     key = await reader.readexactly(4) if masked else b""
     payload = await reader.readexactly(n) if n else b""
     if masked:
@@ -102,8 +143,14 @@ async def client_handshake(
     writer.write(req.encode())
     await writer.drain()
     start, headers = await read_http_head(reader)
-    if "101" not in start:
+    # v1.13.3：原先只判 "101" in start，任意含 101 的状态行都会放行。
+    parts = start.split(" ")
+    if len(parts) < 2 or parts[0].upper() != "HTTP/1.1" or parts[1] != "101":
         raise ConnectionError(f"WS 握手失败: {start}")
+    if headers.get("upgrade", "").lower() != "websocket":
+        raise ConnectionError("WS 握手失败：缺少 Upgrade: websocket")
+    if "upgrade" not in [x.strip().lower() for x in headers.get("connection", "").split(",")]:
+        raise ConnectionError("WS 握手失败：缺少 Connection: Upgrade")
     if headers.get("sec-websocket-accept") != accept_key(key):
         raise ConnectionError("WS 握手校验失败（Accept 不匹配）")
 
@@ -118,10 +165,20 @@ async def server_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamW
         start, headers = await read_http_head(reader)
     except Exception:
         return (False, "") if with_line else False
+    # v1.13.3：补齐 RFC 6455 服务端侧的最低校验，避免非标准请求也被升级成隧道。
+    if not start.upper().startswith("GET "):
+        return (False, start) if with_line else False
     if headers.get("upgrade", "").lower() != "websocket":
         return (False, start) if with_line else False
+    if "upgrade" not in [x.strip().lower() for x in headers.get("connection", "").split(",")]:
+        return (False, start) if with_line else False
+    if headers.get("sec-websocket-version", "") != "13":
+        return (False, start) if with_line else False
     key = headers.get("sec-websocket-key", "")
-    if not key:
+    try:
+        if len(base64.b64decode(key, validate=True)) != 16:
+            return (False, start) if with_line else False
+    except Exception:
         return (False, start) if with_line else False
     writer.write(
         (
