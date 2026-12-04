@@ -16,6 +16,21 @@ import hmac
 import os
 import struct
 
+# 原生实现优先：OpenSSL(AES-NI) 实测 1800 MB/s，纯 Python 仅 0.8 MB/s（相差约 2250 倍）。
+# 线格式完全一致（nonce || 密文 || tag），Worker 侧 WebCrypto 无需任何改动。
+# 无 cryptography 的环境自动回退纯 Python，保证可移植性。
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM_NATIVE
+    BACKEND = "native"
+except ImportError:  # v1.13.3：只捕获「库不存在」。装了但损坏/动态库加载失败
+    _AESGCM_NATIVE = None  # 必须显式报错，不能被悄悄降级成纯 Python 后端。
+    BACKEND = "python"
+
+# 排障/对照用开关：设 TUNNEL_CRYPTO=python 可强制回到纯 Python 实现，无需改文件
+if os.environ.get("TUNNEL_CRYPTO", "").strip().lower() == "python":
+    _AESGCM_NATIVE = None
+    BACKEND = "python"
+
 BLOCK = 16
 NONCE_LEN = 12
 TAG_LEN = 16
@@ -189,12 +204,18 @@ class Cipher:
     """一把密钥对应一个实例；建表只做一次，之后每帧复用"""
 
     def __init__(self, key: bytes):
-        self.aes = AES128(key)
-        self.table = _build_ghtable(int.from_bytes(self.aes.encrypt_block(b"\x00" * 16), "big"))
+        # 原生分支不建 T 表、不做 GF 乘法，握手与首帧都更快
+        self._native = _AESGCM_NATIVE(key) if _AESGCM_NATIVE is not None else None
+        if self._native is None:
+            self.aes = AES128(key)
+            self.table = _build_ghtable(int.from_bytes(self.aes.encrypt_block(b"\x00" * 16), "big"))
 
     def seal(self, plaintext: bytes, aad: bytes = b"") -> bytes:
         """返回 nonce(12) || 密文 || tag(16)"""
         nonce = os.urandom(NONCE_LEN)
+        if self._native is not None:
+            # 必须逐帧独立 nonce：GCM 下重用 nonce 会直接毁掉机密性与完整性
+            return nonce + self._native.encrypt(nonce, plaintext, aad or None)
         ct = _ctr(self.aes, nonce + b"\x00\x00\x00\x02", plaintext)
         return nonce + ct + _tag(self.aes, self.table, nonce, aad, ct)
 
@@ -202,7 +223,14 @@ class Cipher:
         """校验失败抛 ValueError（AEAD 提供完整性，等同鉴权失败）"""
         if len(blob) < NONCE_LEN + TAG_LEN:
             raise ValueError("密文过短")
-        nonce, ct, tag = blob[:NONCE_LEN], blob[NONCE_LEN:-TAG_LEN], blob[-TAG_LEN:]
+        nonce = blob[:NONCE_LEN]
+        if self._native is not None:
+            try:
+                return self._native.decrypt(nonce, blob[NONCE_LEN:], aad or None)
+            except Exception as exc:
+                # 统一成 ValueError：上层按「认证失败」处理，不泄漏底层差异
+                raise ValueError(f"认证失败（{type(exc).__name__}）") from None
+        ct, tag = blob[NONCE_LEN:-TAG_LEN], blob[-TAG_LEN:]
         expect = _tag(self.aes, self.table, nonce, aad, ct)
         # 恒定时间比较，避免时序侧信道
         if not hmac.compare_digest(tag, expect):
@@ -237,9 +265,13 @@ def selftest() -> bool:
     ok = True
     # 用例：K/P/IV 全零，期望 C 与 T 见 GCM 规范 Test Case 2
     k = b"\x00" * 16
-    c = Cipher(k)
-    ct = _ctr(c.aes, b"\x00" * 12 + b"\x00\x00\x00\x02", b"\x00" * 16)
-    tag = _tag(c.aes, c.table, b"\x00" * 12, b"", ct)
+    # NIST 向量固定用纯 Python 实现验证：即使当前生效的是 native 后端，
+    # 也能顺带证明回退实现没被改坏。两条路径都要保活，否则换机到没装
+    # cryptography 的机器上才会暴露问题。
+    aes = AES128(k)
+    table = _build_ghtable(int.from_bytes(aes.encrypt_block(b"\x00" * 16), "big"))
+    ct = _ctr(aes, b"\x00" * 12 + b"\x00\x00\x00\x02", b"\x00" * 16)
+    tag = _tag(aes, table, b"\x00" * 12, b"", ct)
     exp_c = bytes.fromhex("0388dace60b6a392f328c2b971b2fe78")
     exp_t = bytes.fromhex("ab6e47d42cec13bdf53a67b21257bddf")
     if ct != exp_c:
@@ -248,7 +280,8 @@ def selftest() -> bool:
     if tag != exp_t:
         print("  [FAIL] tag 与 NIST 向量不符")
         ok = False
-    # 往返
+    # 往返：用当前生效的后端（native 或纯 Python），验证真实运行路径
+    c = Cipher(k)
     for size in (0, 1, 15, 16, 17, 1000, 65536):
         msg = os.urandom(size)
         blob = c.seal(msg)
@@ -278,8 +311,10 @@ if __name__ == "__main__":
     import sys
     import time
 
-    print("自检:", "通过" if selftest() else "失败")
-    if not selftest():
+    # selftest 只跑一次：它内部含 64KB 往返与篡改检测，重复调用纯属浪费
+    passed = selftest()
+    print(f"自检: {'通过' if passed else '失败'}  后端={BACKEND}")
+    if not passed:
         sys.exit(1)
 
     # 吞吐量：决定是否成为隧道的瓶颈
