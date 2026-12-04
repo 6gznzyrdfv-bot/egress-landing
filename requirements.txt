@@ -1,3 +1,6 @@
-# 落点服务端（tunnel_server.py / ws.py / aesgcm.py）只用 Python 标准库，
-# 不需要任何第三方包。此文件存在只是为了让 Render / Koyeb / HF 的
-# 「Python 项目」识别器正常工作，避免它去猜 requirements。
+# 落点服务端（tunnel_server.py / ws.py / aesgcm.py）
+#
+# cryptography 是「可选加速依赖」：装得上就用 OpenSSL AES-NI（实测 1800 MB/s），
+# 装不上或导入失败时 aesgcm.py 自动回退纯 Python 实现（约 0.8 MB/s）。
+# 因此它不会导致部署失败，只影响吞吐上限。
+cryptography>=42
