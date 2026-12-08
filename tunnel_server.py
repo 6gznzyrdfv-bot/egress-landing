@@ -35,6 +35,14 @@ for _stream in (sys.stdout, sys.stderr):
 
 TOKEN = ""
 CHUNK = 65536
+# v1.19.9（C）：目标首字节超时。目标 TCP 连上后一直不回数据时，落点必须主动结束，
+# 否则客户端只能靠自己的看门狗猜（已知主域 5.2s / 未知 14.3s 才止损）。
+# 6s 的取法：api.github.com 这类正常站经隧道首字节 3–4s，留 2s 余量；
+# 同时小于客户端的满额首试（14.3s），冷启动/未知站点也能提前 8s 得到结论。
+FIRST_BYTE_S = 6.0
+# 目标静默时用这个原因关 WS；客户端据此按"可重试的 stall"处理，
+# 而不是当成正常 EOF（否则一次上游静默就等于让浏览器整条连接失败）。
+CLOSE_REASON_SILENT = b"target_silent"
 # 目标白名单：仅本机自测（落点与目标都在 127.0.0.1）时由 --allow-target-cidr 填入。
 # 生产模式下恒为空列表 —— 不校验目标的落点等于一台公开的 SSRF 跳板。
 ALLOW_CIDRS: list = []
@@ -47,17 +55,36 @@ _LINK_ERRORS = (ConnectionResetError, BrokenPipeError, OSError,
 
 
 async def tcp_to_ws(tcp_reader: asyncio.StreamReader, ws_writer: asyncio.StreamWriter,
-                    cipher=None) -> None:
-    """目标站 -> 客户端；连接中断时正常退出，不向上抛异常"""
+                    cipher=None, first_timeout: float = 0.0) -> str:
+    """目标站 -> 客户端；连接中断时正常退出，不向上抛异常。
+
+    v1.19.9（C）：加首字节看门狗。返回 'silent' 表示"目标接受了 TCP 但 first_timeout
+    秒内一个字节都没回"——这类静默只能由**落点**判定，客户端看不到目标侧状态，
+    只能靠自己的看门狗盲等。其余情况返回 'eof'。
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + first_timeout if first_timeout > 0 else None
+    got_data = False
     try:
         while True:
-            data = await tcp_reader.read(CHUNK)
+            if deadline is not None and not got_data:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return "silent"
+                try:
+                    data = await asyncio.wait_for(tcp_reader.read(CHUNK), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return "silent"
+            else:
+                data = await tcp_reader.read(CHUNK)
             if not data:
                 break
+            got_data = True
             ws_writer.write(ws.encode_frame(cipher.seal(data) if cipher else data, ws.OP_BIN, mask=False))
             await ws_writer.drain()
     except _LINK_ERRORS:
         pass
+    return "eof"
 
 
 async def ws_to_tcp(ws_reader: asyncio.StreamReader, tcp_writer: asyncio.StreamWriter,
@@ -179,9 +206,22 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
 
         await send_text(writer, {"t": "ok", "peer": f"{host}:{port}"}, cipher)
 
-        up = asyncio.create_task(tcp_to_ws(tcp_reader, writer, cipher))
+        up = asyncio.create_task(tcp_to_ws(tcp_reader, writer, cipher, FIRST_BYTE_S))
         down = asyncio.create_task(ws_to_tcp(reader, tcp_writer, cipher, writer))
-        _, pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+        done, pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
+        # v1.19.9（C）：目标静默时主动告知原因再关流。客户端收到 target_silent
+        # 会按可重试的 stall 处理（换边缘重放），而不是当成正常 EOF 直接断浏览器。
+        if up in done and not up.cancelled():
+            try:
+                if up.result() == "silent":
+                    print(f"[server] {host}:{port} 目标 {FIRST_BYTE_S:g}s 无首字节，"
+                          f"主动关流（target_silent）", flush=True)
+                    writer.write(ws.encode_frame(
+                        (1011).to_bytes(2, "big") + CLOSE_REASON_SILENT,
+                        ws.OP_CLOSE, mask=False))
+                    await writer.drain()
+            except Exception:
+                pass
         for task in pending:
             task.cancel()
     except Exception:
@@ -203,10 +243,16 @@ async def main() -> None:
     ap.add_argument("--allow-target-cidr", default="",
                     help="仅本机实验：放行指定目标网段（如 127.0.0.1/32），"
                          "必须与 --allow-insecure-local 同时使用")
+    ap.add_argument("--first-byte-timeout",
+                    type=float,
+                    default=float(os.environ.get("FIRST_BYTE_TIMEOUT", "6")),
+                    help="目标连上后多少秒仍无任何回程字节即主动关流并告知 target_silent；"
+                         "0 = 关闭（默认 6）")
     args = ap.parse_args()
 
-    global TOKEN, ALLOW_CIDRS
+    global TOKEN, ALLOW_CIDRS, FIRST_BYTE_S
     TOKEN = args.token
+    FIRST_BYTE_S = max(0.0, args.first_byte_timeout)
 
     # 监听地址必须是 IP 字面量：用主机名会引入一次解析，无法判断是否回环
     import ipaddress
